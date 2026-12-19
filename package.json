@@ -65,6 +65,7 @@
     "@types/node": "^22.10.2",
     "@types/pg": "^8.15.5",
     "preact": "^10.29.7",
+    "preact-render-to-string": "6.8.4",
     "typescript": "^5.7.2",
     "vite": "8.1.5",
     "vitest": "^2.1.8"

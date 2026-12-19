@@ -31,6 +31,10 @@ beforeAll(async () => {
       ...process.env,
       PORT: String(port),
       DATA_DIR: dataDir,
+      DOTENV_CONFIG_PATH: path.join(dataDir, ".env"),
+      DATABASE_URL: "",
+      REFUEL402_NO_LISTEN: "0",
+      SAME_WALLET_EXECUTION_ENABLED: "0",
       HEDERA_NETWORK: "testnet",
       SPONSOR_ACCOUNT_ID: "",
       SPONSOR_PRIVATE_KEY: "",
@@ -47,6 +51,9 @@ beforeAll(async () => {
   // measured ~1.6s alone but past 30s when the whole suite competes for I/O.
   // Wait for the asserted health signal rather than a machine-speed assumption.
   for (let i = 0; i < 900; i++) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Read-only server exited before readiness (${child.signalCode ?? child.exitCode})`);
+    }
     try {
       const response = await fetch(`${base}/v1/health`);
       if (response.ok) return;
@@ -62,6 +69,26 @@ afterAll(() => {
 });
 
 describe("dual-network read contract", () => {
+  it("serves the recovery mutations and the read-only journey and Activity contract", async () => {
+    const response = await fetch(base + "/v1/openapi.json");
+    expect(response.status).toBe(200);
+    const spec = await response.json();
+    expect(spec.openapi).toBe("3.1.0");
+    expect(spec.info.version).toBe("0.5.0");
+    const journey = "/v1/product/journeys/{id}";
+    for (const suffix of ["refuel-authorization", "bridge/adopt", "reconcile-submissions", "source-quote", "destination-quote"]) {
+      const status = suffix === "refuel-authorization" ? "201" : "200";
+      expect(spec.paths[journey + "/" + suffix]?.post?.responses, suffix).toHaveProperty(status);
+    }
+    const page = spec.paths["/v1/product/journeys"].get;
+    expect(page.summary).toMatch(/account-scoped.*without selecting or mutating/i);
+    expect(page.parameters).toContainEqual(expect.objectContaining({
+      name: "beforeJourneyId", in: "query", schema: expect.objectContaining({ format: "uuid" }),
+    }));
+    expect(spec.paths[journey].get.summary).toMatch(/pure read.*recovery decision/i);
+    expect(spec.paths[journey + "/reconcile-submissions"].post.summary).toMatch(/without signing or resubmission/i);
+  });
+
   it("exposes bounded operational health and exact browser CORS", async () => {
     const ready = await fetch(`${base}/readyz`);
     expect(ready.status).toBe(200);
