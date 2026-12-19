@@ -1,25 +1,67 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { h } from "preact";
+import { render } from "preact-render-to-string";
+import { createStore, RECOVERY_REPOLL_MS } from "./store.js";
+import ts from "typescript";
 
-/**
- * Source contract for the product shell.
- *
- * The shell is now a Preact tree (app.jsx → compose/ + journey/, on the ui/
- * primitives) instead of one hand-written index.html plus app.js. Every pin in
- * this file is the same product invariant the previous DOM-string contract
- * held; only the place the guarantee lives has moved. The seven logic modules
- * are untouched and are still pinned here directly.
- */
-
+// Keep static restrictions on imports, call sites and assets separate from rendered UI checks.
 const root = path.dirname(fileURLToPath(import.meta.url));
-const read = (...parts: string[]) => fs.readFileSync(path.join(root, ...parts), "utf8");
+const printer = ts.createPrinter({ removeComments: true, neverAsciiEscape: true });
+
+function read(...parts: string[]) {
+  const file = path.join(root, ...parts);
+  const raw = fs.readFileSync(file, "utf8");
+  if (!/\.[jt]sx?$/.test(file)) return raw;
+  const tree = ts.createSourceFile(file, raw, ts.ScriptTarget.Latest);
+  if (!tree.statements.length) throw new Error("Empty module: " + file);
+  const normalized = ts.transform(tree, [context => {
+    const visit: ts.Visitor = node => ts.isStringLiteral(node)
+      ? ts.factory.createStringLiteral(node.text)
+      : ts.visitEachChild(node, visit, context);
+    return source => ts.visitEachChild(source, visit, context);
+  }]);
+  try {
+    return printer.printFile(normalized.transformed[0]!).replace(/\n\s*/g, " ");
+  } finally {
+    normalized.dispose();
+  }
+}
 
 const html = read("index.html");
 const app = read("app.jsx");
 const store = read("store.js");
 const shellModel = read("shell-view-model.js");
+
+// Bound each negative assertion to its function, even when adjacent code is reordered.
+const storeTree = ts.createSourceFile("store.js", store, ts.ScriptTarget.Latest, true);
+const declarations = new Map<string, ts.FunctionDeclaration>();
+function collect(node: ts.Node) {
+  if (ts.isFunctionDeclaration(node) && node.name) declarations.set(node.name.text, node);
+  ts.forEachChild(node, collect);
+}
+collect(storeTree);
+
+function storeFunction(name: string) {
+  const declaration = declarations.get(name);
+  if (!declaration) throw new Error("Missing store function: " + name);
+  return declaration.getText(storeTree);
+}
+
+async function renderCompose(route: "bridge_only" | "bridge_plus_refuel") {
+  vi.resetModules();
+  const { state, actions } = createStore({ location: { search: "?route=" + route } });
+  // The catalog has loaded, with no available assets and no connected wallet.
+  vi.doMock("./store.js", () => ({ state: { ...state, options: { value: {} } }, actions }));
+  try {
+    const { ComposeCard } = await import("./compose/ComposeCard.jsx");
+    return render(h(ComposeCard, {}));
+  } finally {
+    vi.doUnmock("./store.js");
+  }
+}
 
 const composeCard = read("compose", "ComposeCard.jsx");
 const sendBox = read("compose", "SendBox.jsx");
@@ -83,6 +125,7 @@ const everySource = [...surfaces, store, composeModel, journeyModel, shellModel,
 const mainnetCatalog = JSON.parse(read("..", "config", "support.mainnet.json"));
 const section = (source: string, from: string, to: string) => {
   const start = source.indexOf(from);
+  if (start < 0) throw new Error("Missing section: " + from);
   const end = source.indexOf(to, start + from.length);
   return source.slice(start, end === -1 ? undefined : end);
 };
@@ -168,22 +211,13 @@ describe("one send, two receives", () => {
     expect(store).toContain('requestedRouteMode === "bridge_only" ? "bridge_only" : "bridge_plus_refuel"');
   });
 
-  it("renders exactly one input and one receive group in that order, with no decorative fork", () => {
-    expect(composeCard.match(/<SendBox/g)).toHaveLength(1);
-    expect(composeCard.match(/<ReceiveGroup/g)).toHaveLength(1);
-    expect(composeCard.match(/<HbarExactRow/g)).toHaveLength(1);
-    expect(composeCard.match(/<KeptAssetRow/g)).toHaveLength(1);
-    // The ⑂ beam graphic between send and receive was decoration that read as a
-    // control; the group heading and row count already say what it said.
-    for (const source of everySource) expect(source).not.toContain("SplitNode");
-    expect(css).not.toContain(".compose-split");
-    const order = [
-      composeCard.indexOf("<SendBox"),
-      composeCard.indexOf("<ReceiveGroup"),
-    ];
-    expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(composeCard.indexOf("<HbarExactRow")).toBeLessThan(composeCard.indexOf("<KeptAssetRow"));
-    expect(receiveGroup).toContain('class="compose-receive__rows"');
+  it("renders the send field before the exact HBAR and retained asset rows", async () => {
+    const html = await renderCompose("bridge_plus_refuel");
+    expect(html.match(/<input\b/g)).toHaveLength(2);
+    expect(html.match(/class="compose-receive"/g)).toHaveLength(1);
+    expect(html).toMatch(/aria-label="Amount to bridge".*aria-label="Exact HBAR to receive on Hedera".*compose-row--kept/s);
+    expect(html).toContain("Refuel price protection");
+    expect(html).not.toContain("compose-split");
     expect(css).toContain(".compose-row + .compose-row");
   });
 
@@ -235,19 +269,15 @@ describe("one send, two receives", () => {
     expect(composeCard).toContain("onSlippage={(value) => actions.setSlippage(value)}");
   });
 
-  it("recomposes bridge_only to one input and one output with no refuel controls", () => {
-    expect(composeCard).toContain('const refuel = routeMode !== "bridge_only"');
-    expect(composeCard).toContain("{refuel && receive.hbar");
-    expect(composeCard).toMatch(/\{refuel\s*\?\s*\(\s*<>\s*<PresetChips/);
-    expect(composeCard).toContain("<FeasibilityMeter");
-    expect(composeModel).toContain('const refuel = routeMode !== "bridge_only"');
-    expect(composeModel).toContain('applicable: mode !== "bridge_only"');
+  it("renders a single amount field and one retained asset without refuel controls in bridge-only mode", async () => {
+    const html = await renderCompose("bridge_only");
+    expect(html.match(/<input\b/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Amount to bridge"');
+    expect(html.match(/compose-row--kept/g)).toHaveLength(1);
+    expect(html).not.toMatch(/Exact HBAR|compose-presets|Refuel price protection|compose-row--exact/);
     expect(feasibilityMeter).toContain("if (!feasibility.applicable) return null");
     expect(journeyModel).toContain('routeMode === "bridge_only"');
-    // bridge_only still shows exactly the first three steps; which list the
-    // refuel modes use is decided separately, by whether the refuel was
-    // pre-authorized.
-    expect(viewModelSource).toContain('routeMode === "bridge_only"\n    ? STEPS.slice(0, 3)');
+    expect(viewModelSource).toContain('routeMode === "bridge_only" ? STEPS.slice(0, 3)');
   });
 });
 
@@ -297,7 +327,7 @@ describe("Max is a server figure", () => {
   it("routes the Max control to the server solver and never computes one client-side", () => {
     expect(presetChips).toContain("onMax?.()");
     expect(composeCard).toContain("await actions.requestMaximumHbar()");
-    const maxHandler = section(store, "async function requestMaximumHbar()", "// --------------------------------------------------------------- recovery");
+    const maxHandler = storeFunction("requestMaximumHbar");
     expect(maxHandler).toContain("solveMaximumHbar: true");
     expect(maxHandler).toContain('client.request("/v1/product/quote"');
     expect(maxHandler).toContain("quote.feasibility?.maximumTinybar");
@@ -310,10 +340,10 @@ describe("Max is a server figure", () => {
     // The solver prices one draft; with no amount entered there is nothing to
     // price, and the control used to fail there. The configured policy cap is a
     // server number from /v1/product/options, not a client computation.
-    const published = section(store, "function publishedMaximumTinybar()", "/** A solve prices one specific draft");
+    const published = storeFunction("publishedMaximumTinybar");
     expect(published).toContain("quoteLimitValue.peek()?.maximumTinybar");
     expect(published).toContain("optionsValue.peek()?.limits?.maximumConfiguredHbarTinybar");
-    const maxHandler = section(store, "async function requestMaximumHbar()", "// --------------------------------------------------------------- recovery");
+    const maxHandler = storeFunction("requestMaximumHbar");
     expect(maxHandler).toContain("const published = publishedMaximumTinybar()");
     expect(maxHandler.indexOf("const published")).toBeLessThan(maxHandler.indexOf("solveMaximumHbar: true"));
     expect(maxHandler).toContain("if (!draftAmountEntered()) return");
@@ -380,7 +410,7 @@ describe("one primary action per surface", () => {
     for (const source of everySource) {
       expect(source).not.toMatch(/location\.(reload|assign|replace)/);
     }
-    const dispatch = section(store, "async function submitPrimary()", "function cancelRecovery()");
+    const dispatch = storeFunction("submitPrimary");
     expect(dispatch).toContain("if (intent.disabled) return");
     expect(dispatch).toContain('case "connect_wallet"');
     expect(dispatch).toContain('case "accept_new_terms"');
@@ -403,7 +433,7 @@ describe("phase discipline and draft separation", () => {
   });
 
   it("persists only a server-authoritative pointer and never an editable draft field", () => {
-    const persisted = section(store, "function persistJourneyCheckpoint()", "// ----------------------------------------------------------- orchestrator");
+    const persisted = storeFunction("persistJourneyCheckpoint");
     expect(persisted).toContain("journeyId: journeyIdValue.peek()");
     expect(persisted).toContain("account,");
     for (const leak of ["quote:", "journey:", "recovery:", "events", "sourceAmount", "desiredHbar", "slippage", "draft"]) {
@@ -416,7 +446,7 @@ describe("phase discipline and draft separation", () => {
     }
     // Draft fields only ever come back from a server journey record.
     expect(store).toContain("function restoreRecoveredSelection(journey, quote)");
-    const restore = section(store, "function restoreRecoveredSelection(journey, quote)", "// ---------------------------------------------------------------- catalog");
+    const restore = storeFunction("restoreRecoveredSelection");
     expect(restore).toContain("quote.bridge?.normalized?.sourceAmount");
     expect(restore).toContain("quote.amountLedger?.hbar?.exactOutputTinybar");
     expect(restore).not.toContain("persistence.");
@@ -428,8 +458,8 @@ describe("phase discipline and draft separation", () => {
 
   it("keeps a selected journey's draft locked and separate from the editable one", () => {
     expect(store).toContain("const draftLocked = computed(() => Boolean(journeyIdValue.value))");
-    for (const setter of ["function setAmount(value)", "function setDesiredHbar(value)", "function setSlippage(value)", "function selectToken(token)", "function setMaxAmount()"]) {
-      expect(section(store, setter, "\n  }\n"), setter).toContain("draftLocked.peek()");
+    for (const setter of ["setAmount", "setDesiredHbar", "setSlippage", "selectToken", "setMaxAmount"]) {
+      expect(storeFunction(setter), setter).toContain("draftLocked.peek()");
     }
     expect(composeCard).toContain("const locked = state.draftLocked.value");
     expect(sendBox).toContain("disabled={disabled}");
@@ -450,10 +480,10 @@ describe("phase discipline and draft separation", () => {
 
 describe("recovery reads stay authoritative, bounded, and never mutate", () => {
   it("re-polls only safe server reads and never hides a destination-quote POST inside a GET", () => {
-    expect(store).toContain("export const RECOVERY_REPOLL_MS = 12_000");
+    expect(RECOVERY_REPOLL_MS).toBe(12_000);
     expect(store).toContain("function recoveryRepollable()");
     expect(store).toContain("Number.isFinite(recovery.revalidateAfterMs)");
-    const apply = section(store, "function applyServerJourney(response)", "function stopRecoveryPolling()");
+    const apply = storeFunction("applyServerJourney");
     expect(apply).not.toContain("refreshDestinationQuote");
     const read = section(orchestratorSource, "async fetchJourneyDecision", "async resume");
     expect(read).toContain("this.request(`/v1/product/journeys/${journeyId}`");
@@ -464,7 +494,7 @@ describe("recovery reads stay authoritative, bounded, and never mutate", () => {
     expect(store).toContain("let recoveryRepollInFlight = false");
     expect(store).toContain("if (recoveryRepollInFlight) {");
     expect(store).toContain("const sequence = ++recoveryRepollSequence");
-    const repoll = section(store, "async function repollRecoveryDecision()", "async function recoverCurrentJourney(");
+    const repoll = storeFunction("repollRecoveryDecision");
     expect(repoll).toContain("} finally {");
     expect(repoll).toContain("recoveryRepollInFlight = false");
     expect(repoll.indexOf("if (sequence !== recoveryRepollSequence) return")).toBeLessThan(repoll.indexOf("applyServerJourney(decision)"));
@@ -473,10 +503,10 @@ describe("recovery reads stay authoritative, bounded, and never mutate", () => {
   it("never refreshes a destination quote from a timer or an unattended read", () => {
     expect(store).not.toContain("MAX_UNATTENDED_QUOTE_REFRESHES");
     expect(store).not.toContain("bridgeConsentAwaitingQuote");
-    const timer = section(store, "function startQuoteTimer()", "function restoreRecoveredSelection(");
+    const timer = storeFunction("startQuoteTimer");
     expect(timer).not.toContain("refreshDestinationQuote");
     expect(timer).not.toContain("scheduleRecoveryRepoll");
-    const explicit = section(store, "async function refreshRecoveryDestinationQuote()", "// ------------------------------------------------------------- execution");
+    const explicit = storeFunction("refreshRecoveryDestinationQuote");
     expect(explicit).toContain("orchestrator.refreshDestinationQuote({ journeyId })");
   });
 
@@ -503,12 +533,12 @@ describe("recovery reads stay authoritative, bounded, and never mutate", () => {
     expect(store).toContain("recoveryProvisionalValue.value = true");
     expect(journeyModel).toContain('if (recoveryProvisional) return "rechecking"');
     expect(journeyView).toContain('if (surface === "rechecking") return <RecheckingCard />');
-    expect(journeyView).toContain("provisional");
+    expect(journeyView).toContain("The server decides what this journey is");
     expect(journeyModel).toContain("export function journeySurface({");
   });
 
   it("keeps a failed selected-journey read provisional with no replay or local fallback", () => {
-    const recover = section(store, "async function recoverCurrentJourney(", "async function refreshRecoveryDestinationQuote()");
+    const recover = storeFunction("recoverCurrentJourney");
     const failure = recover.slice(recover.indexOf("} catch (error) {"));
     expect(failure).toContain("recoveryProvisionalValue.value = true");
     expect(failure).toContain("The server record remains unchanged");
@@ -517,7 +547,7 @@ describe("recovery reads stay authoritative, bounded, and never mutate", () => {
   });
 
   it("bounds every recovery read and lets the owner stop one", () => {
-    expect(clientSource).toContain("const DEFAULT_REQUEST_TIMEOUT_MS = 15_000");
+    expect(clientSource).toContain("const DEFAULT_REQUEST_TIMEOUT_MS = 15000");
     expect(clientSource).toContain("AbortSignal.timeout(effectiveTimeoutMs)");
     expect(store).toContain("recoveryController = new AbortController()");
     expect(store).toContain("function cancelRecovery()");
@@ -528,7 +558,7 @@ describe("recovery reads stay authoritative, bounded, and never mutate", () => {
 
 describe("new transfer archives, never cancels or replays", () => {
   it("detaches locally without deleting, replaying, or mutating the server journey", () => {
-    const detach = section(store, "async function startNewTransfer()", "// --------------------------------------------------------------- activity");
+    const detach = storeFunction("startNewTransfer");
     expect(detach).toContain("persistence.clear(account)");
     expect(detach).toContain("resetSelectedJourneyState()");
     expect(detach).toContain("resetEditableDraft()");
@@ -546,14 +576,14 @@ describe("worsened post-consent terms need one explicit acceptance", () => {
     expect(store).toContain("function raiseTermsGate(error)");
     expect(store).toContain('error?.body?.code === "QUOTE_ECONOMICS_WORSENED" ? error.body.details : null');
     expect(store).toContain("if (!details?.consented || !details?.refreshed) return false");
-    const gate = section(store, "function raiseTermsGate(error)", "function resetTokenBalance(");
+    const gate = storeFunction("raiseTermsGate");
     expect(gate).not.toContain("executeJourney");
     expect(gate).not.toContain("orchestrator.");
     expect(gate).not.toContain("wallet.");
     expect(store.match(/quoteConsentGateValue\.value = null/g)).toHaveLength(2);
-    const repollable = section(store, "function recoveryRepollable()", "function scheduleRecoveryRepoll()");
+    const repollable = storeFunction("recoveryRepollable");
     expect(repollable).toContain("if (quoteConsentGateValue.peek()) return false");
-    const apply = section(store, "function applyServerJourney(response)", "function stopRecoveryPolling()");
+    const apply = storeFunction("applyServerJourney");
     expect(apply).not.toContain("raiseTermsGate");
   });
 
@@ -572,7 +602,7 @@ describe("worsened post-consent terms need one explicit acceptance", () => {
     expect(productModelSource).toContain('["desiredHbarTinybar", "Exact HBAR you receive", "hbar"]');
     expect(termsCard).toContain("Nothing was signed, submitted, or charged.");
     expect(journeyModel).toContain("Accept the new terms and continue");
-    const execute = section(store, "async function executeJourney()", "async function reconcileSubmissions()");
+    const execute = storeFunction("executeJourney");
     expect(execute).toContain("const acceptedNewTerms = Boolean(quoteConsentGateValue.peek() && journeyIdValue.peek())");
     expect(execute).toContain("if (acceptedNewTerms) {");
     expect(execute).toContain("orchestrator.refreshDestinationQuote({ journeyId: journeyIdValue.peek() })");
@@ -591,7 +621,7 @@ describe("owner-signed bridge adoption", () => {
 
   it("binds only the hash the owner typed, behind one explicit signature", () => {
     expect(store).toContain("export const ORIGIN_TRANSACTION_HASH = /^0x[0-9a-fA-F]{64}$/");
-    const adopt = section(store, "async function adoptBridge(", "async function startNewTransfer()");
+    const adopt = storeFunction("adoptBridge");
     expect(adopt).toContain("ORIGIN_TRANSACTION_HASH.test(hash)");
     expect(adopt).toContain("wallet.signBridgeAdoption");
     expect(adopt).toContain("client.adoptBridge(journeyIdValue.peek(), { sourceTransactionHash: hash, confirmation })");
@@ -712,7 +742,7 @@ describe("journey surfaces read as one calm grammar", () => {
 
 describe("Activity stays secondary, server-bounded, and account-scoped", () => {
   it("reads one bounded page per account and cancels in flight on account change", () => {
-    const load = section(store, "async function loadActivity(", "async function openActivity()");
+    const load = storeFunction("loadActivity");
     expect(load).toContain("/v1/product/journeys?account=");
     expect(load).toContain("limit=${ACTIVITY_PAGE_SIZE}");
     expect(load).toContain("activityController?.abort()");
@@ -721,14 +751,14 @@ describe("Activity stays secondary, server-bounded, and account-scoped", () => {
     expect(load).not.toContain("journeyIdValue.value =");
     expect(store).toContain("const ACTIVITY_PAGE_SIZE = 8");
     expect(store).not.toContain("persistence.historyFor");
-    const onWallet = section(store, "function onWalletSnapshot(snapshot)", "// ---------------------------------------------------------------- actions");
+    const onWallet = storeFunction("onWalletSnapshot");
     expect(onWallet).toContain("activityItemsValue.value = []");
     expect(onWallet).toContain("persistence.clearUrl()");
     expect(onWallet).toContain("resetSelectedJourneyState()");
   });
 
   it("opens a row as an explicit server read that never touches another journey", () => {
-    const select = section(store, "async function selectActivityJourney(journeyId)", "// ----------------------------------------------------------------- wallet");
+    const select = storeFunction("selectActivityJourney");
     expect(select).toContain("resetSelectedJourneyState()");
     expect(select).toContain("persistence.persist({");
     expect(select).toContain("await recoverCurrentJourney(journeyId)");
@@ -760,7 +790,7 @@ describe("Activity stays secondary, server-bounded, and account-scoped", () => {
 
 describe("quote freshness warns and never acts", () => {
   it("guards a start on quote validity and re-quotes instead of consenting on stale terms", () => {
-    const execute = section(store, "async function executeJourney()", "async function reconcileSubmissions()");
+    const execute = storeFunction("executeJourney");
     expect(execute).toContain("!quoteStillValid(quoteValue.peek(), quoteContext())");
     expect(execute).toContain("quoteStaleValue.peek() || driftedQuote || quoteValue.peek().expiresAt <= now()");
     expect(execute).toContain("await requestQuote()");
@@ -772,7 +802,7 @@ describe("quote freshness warns and never acts", () => {
   // capability first made that press a permanent dead click: it returned in total
   // silence, with no request, no message, and no wallet prompt.
   it("offers a re-price before it refuses on execute capability", () => {
-    const execute = section(store, "async function executeJourney()", "async function reconcileSubmissions()");
+    const execute = storeFunction("executeJourney");
     const reprice = execute.indexOf("const stale = Boolean(quoteValue.peek())");
     const capability = execute.indexOf("!quoteValue.peek()?.capabilities?.execute");
     expect(reprice).toBeGreaterThan(-1);
@@ -782,12 +812,20 @@ describe("quote freshness warns and never acts", () => {
   // Every refusal states itself. A press that cannot proceed used to change
   // nothing observable at all, which is indistinguishable from a broken app.
   it("never refuses to start a journey in silence", () => {
-    const execute = section(store, "async function executeJourney()", "async function reconcileSubmissions()");
-    const guards = execute.split("\n").filter((line) => /^\s+(if|} else if)\b.*\breturn;\s*$/.test(line));
+    const execute = storeFunction("executeJourney");
+    const guards: string[] = [];
+    function findSilentGuard(node: ts.Node) {
+      if (ts.isIfStatement(node)) {
+        const then = node.thenStatement;
+        const only = ts.isBlock(then) && then.statements.length === 1 ? then.statements[0] : then;
+        if (only && ts.isReturnStatement(only) && !only.expression) guards.push(node.expression.getText(storeTree));
+      }
+      ts.forEachChild(node, findSilentGuard);
+    }
+    findSilentGuard(declarations.get("executeJourney")!);
     // Only the re-entrancy guard may be silent: a second click during a live run
     // already has the CTA spinning.
-    expect(guards).toHaveLength(1);
-    expect(guards[0]).toContain("runInFlight");
+    expect(guards).toEqual(["runInFlight"]);
     for (const message of [
       "an unknown outcome",
       "no live quote yet",
@@ -801,7 +839,7 @@ describe("quote freshness warns and never acts", () => {
     expect(composeModel).toContain("export function deriveQuoteFreshness({");
     expect(composeModel).toContain("No wallet action");
     expect(journeyModel).toContain("nothing signs or resubmits automatically");
-    expect(uiPrimitives.Ring).toContain("The countdown is presentation only");
+    expect(uiPrimitives.Ring).not.toMatch(/onClick|setTimeout|setInterval|actions\.|wallet\./);
     expect(uiPrimitives.Ring).toContain('role="img"');
     expect(css).toContain(".compose__freshness.is-warning");
     expect(css).toContain(".ui-ring.is-expired");
@@ -897,7 +935,7 @@ describe("balance reads stay keyed and honest", () => {
 
   it("follows the wallet's own chain, and refuses to do so where the journey record rules", () => {
     // One-directional bridge: the origin chain is wherever the wallet already is.
-    const follow = section(store, "function followWalletChain(chainId)", "  /**\n   * The explicit escape hatch");
+    const follow = storeFunction("followWalletChain");
     expect(follow).toContain("if (draftLocked.peek() || runInFlight || recoveryValue.peek()) return");
     // Hedera 295/296 is not an origin network in either catalog, and the
     // orchestrator moves the wallet there and back on every leg.
@@ -1091,7 +1129,7 @@ describe("copy discipline", () => {
       expect(surface).not.toContain("x402");
     }
     expect(journeyModel).toContain("permit2");
-    expect(journeyModel).toContain("x402 payment identity");
+    expect(journeyModel).toContain("journey?.payment?.settlementReference");
     expect(journeyModel).toContain("export function evidenceRows({");
   });
 
